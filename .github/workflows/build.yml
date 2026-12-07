@@ -23,16 +23,49 @@ jobs:
 
       - name: Get AutoHotkey v2 and its compiler
         run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force tools | Out-Null
-          Invoke-WebRequest https://www.autohotkey.com/download/ahk-v2.zip -OutFile tools\ahk.zip
-          Expand-Archive tools\ahk.zip tools\ahk -Force
-          gh release download --repo AutoHotkey/Ahk2Exe --pattern "*.zip" --dir tools\a2e-zip
-          Get-ChildItem tools\a2e-zip\*.zip | ForEach-Object { Expand-Archive $_.FullName tools\ahk2exe -Force }
-          $ahk = (Get-ChildItem tools\ahk -Recurse -Filter AutoHotkey64.exe | Select-Object -First 1).FullName
-          $a2e = (Get-ChildItem tools\ahk2exe -Recurse -Filter Ahk2Exe.exe | Select-Object -First 1).FullName
-          if (-not $ahk) { Write-Output "::error::AutoHotkey64.exe not found"; exit 1 }
-          if (-not $a2e) { Write-Output "::error::Ahk2Exe.exe not found"; exit 1 }
+          New-Item -ItemType Directory -Force tools\dl | Out-Null
+          function Note($m) { Write-Output "::warning::$m" }
+
+          # --- AutoHotkey v2 (official site, then GitHub release, then Chocolatey) ---
+          try {
+            Invoke-WebRequest https://www.autohotkey.com/download/ahk-v2.zip -OutFile tools\dl\ahk.zip -UseBasicParsing -ErrorAction Stop
+            Expand-Archive tools\dl\ahk.zip tools\ahk -Force -ErrorAction Stop
+          } catch { Note "autohotkey.com download failed: $($_.Exception.Message)" }
+          $ahk = (Get-ChildItem tools\ahk -Recurse -Filter AutoHotkey64.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if (-not $ahk) {
+            try {
+              $url = gh api repos/AutoHotkey/AutoHotkey/releases/latest --jq '.assets[] | select(.name | test("^AutoHotkey_2.*\\.zip$")) | .browser_download_url' | Select-Object -First 1
+              Write-Output "AHK from GitHub: $url"
+              Invoke-WebRequest $url -OutFile tools\dl\ahk-gh.zip -UseBasicParsing -ErrorAction Stop
+              Expand-Archive tools\dl\ahk-gh.zip tools\ahk -Force -ErrorAction Stop
+            } catch { Note "GitHub AHK download failed: $($_.Exception.Message)" }
+            $ahk = (Get-ChildItem tools\ahk -Recurse -Filter AutoHotkey64.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $ahk) {
+            choco install autohotkey -y --no-progress | Out-Null
+            $ahk = (Get-ChildItem "$env:ProgramFiles\AutoHotkey" -Recurse -Filter AutoHotkey64.exe -ErrorAction SilentlyContinue | Where-Object FullName -like '*v2*' | Select-Object -First 1).FullName
+          }
+          if (-not $ahk) { Write-Output "::error::Could not get AutoHotkey v2 from any source"; exit 1 }
+
+          # --- Ahk2Exe compiler (GitHub release) ---
+          try {
+            $urls = @(gh api repos/AutoHotkey/Ahk2Exe/releases/latest --jq '.assets[] | select(.name | endswith(".zip")) | .browser_download_url')
+            Write-Output "Ahk2Exe assets: $($urls -join ', ')"
+            foreach ($u in $urls) {
+              $f = "tools\dl\" + [IO.Path]::GetFileName($u)
+              Invoke-WebRequest $u -OutFile $f -UseBasicParsing -ErrorAction Stop
+              Expand-Archive $f tools\ahk2exe -Force -ErrorAction Stop
+            }
+          } catch { Note "Ahk2Exe download failed: $($_.Exception.Message)" }
+          $a2e = (Get-ChildItem tools\ahk2exe -Recurse -Filter Ahk2Exe.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if (-not $a2e) {
+            try {
+              Invoke-WebRequest https://www.autohotkey.com/download/ahk2exe.zip -OutFile tools\dl\a2e-site.zip -UseBasicParsing -ErrorAction Stop
+              Expand-Archive tools\dl\a2e-site.zip tools\ahk2exe -Force -ErrorAction Stop
+            } catch { Note "autohotkey.com Ahk2Exe download failed: $($_.Exception.Message)" }
+            $a2e = (Get-ChildItem tools\ahk2exe -Recurse -Filter Ahk2Exe.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $a2e) { Write-Output "::error::Could not get the Ahk2Exe compiler from any source"; exit 1 }
           "AHK=$ahk" | Out-File $env:GITHUB_ENV -Append
           "A2E=$a2e" | Out-File $env:GITHUB_ENV -Append
           Write-Output "AutoHotkey: $ahk"
