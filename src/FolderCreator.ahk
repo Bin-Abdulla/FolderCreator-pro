@@ -4,7 +4,7 @@
 ;@Ahk2Exe-SetName Folder Creator
 ;@Ahk2Exe-SetDescription Folder Creator
 ;@Ahk2Exe-SetProductName Folder Creator
-;@Ahk2Exe-SetVersion 2.0.0
+;@Ahk2Exe-SetVersion 2.0.1
 ;@Ahk2Exe-SetCompanyName Ahmed Abdulla
 ;@Ahk2Exe-SetCopyright Ahmed Abdulla
 
@@ -158,13 +158,15 @@ ApplyHotkey(newKey) {
         return false
     HotIf(ExplorerIsActive)
     try {
-        Hotkey(newKey, OnHotkey, "On")
+        ; "$" = use the keyboard hook, so this app gets the keys first even if
+        ; another program (e.g. an old version) has grabbed the same shortcut.
+        Hotkey("$" newKey, OnHotkey, "On")
     } catch {
         HotIf()
         return false
     }
     if (CurKey != "" && CurKey != newKey)
-        try Hotkey(CurKey, "Off")
+        try Hotkey("$" CurKey, "Off")
     HotIf()
     CurKey := newKey
     return true
