@@ -1,45 +1,184 @@
-name: Build FolderCreator
+name: Build Folder Creator
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APP_VERSION: 2.0.${{ github.run_number }}
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Build EXE with PyInstaller
-        run: pyinstaller --onefile --windowed --name FolderCreator app.py
-
-      - name: Install Inno Setup
-        run: choco install innosetup -y
-
-      - name: Build Installer
+      - name: Get AutoHotkey v2 and its compiler
         run: |
-          mkdir output
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force tools | Out-Null
+          Invoke-WebRequest https://www.autohotkey.com/download/ahk-v2.zip -OutFile tools\ahk.zip
+          Expand-Archive tools\ahk.zip tools\ahk -Force
+          gh release download --repo AutoHotkey/Ahk2Exe --pattern "*.zip" --dir tools\a2e-zip
+          Get-ChildItem tools\a2e-zip\*.zip | ForEach-Object { Expand-Archive $_.FullName tools\ahk2exe -Force }
+          $ahk = (Get-ChildItem tools\ahk -Recurse -Filter AutoHotkey64.exe | Select-Object -First 1).FullName
+          $a2e = (Get-ChildItem tools\ahk2exe -Recurse -Filter Ahk2Exe.exe | Select-Object -First 1).FullName
+          if (-not $ahk) { Write-Output "::error::AutoHotkey64.exe not found"; exit 1 }
+          if (-not $a2e) { Write-Output "::error::Ahk2Exe.exe not found"; exit 1 }
+          "AHK=$ahk" | Out-File $env:GITHUB_ENV -Append
+          "A2E=$a2e" | Out-File $env:GITHUB_ENV -Append
+          Write-Output "AutoHotkey: $ahk"
+          Write-Output "Compiler:   $a2e"
 
-      - name: Upload Setup file
+      - name: Check the script for errors
+        run: |
+          $src = "$PWD\src\FolderCreator.ahk"
+          $p = Start-Process $env:AHK -ArgumentList '/ErrorStdOut','/Validate',"`"$src`"" -PassThru -NoNewWindow -RedirectStandardOutput v-out.txt -RedirectStandardError v-err.txt
+          if (-not $p.WaitForExit(30000)) { $p.Kill(); Write-Output "::error::Validation timed out"; exit 1 }
+          $msgs = @(Get-Content v-out.txt, v-err.txt -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
+          $msgs | ForEach-Object { Write-Output "::error::$_" }
+          if ($p.ExitCode -ne 0 -or $msgs.Count -gt 0) { Write-Output "::error::Script check failed (exit $($p.ExitCode))"; exit 1 }
+          Write-Output "Script OK"
+
+      - name: Compile FolderCreator.exe
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $out = "$PWD\dist\FolderCreator.exe"
+          $a = @('/in', "`"$PWD\src\FolderCreator.ahk`"", '/out', "`"$out`"", '/base', "`"$env:AHK`"", '/icon', "`"$PWD\assets\icon.ico`"", '/silent', 'verbose')
+          $p = Start-Process $env:A2E -ArgumentList $a -PassThru -NoNewWindow -RedirectStandardOutput c-out.txt
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Output "::error::Compiler timed out"; exit 1 }
+          Get-Content c-out.txt -ErrorAction SilentlyContinue
+          if (-not (Test-Path $out)) { Write-Output "::error::Compile failed: $(Get-Content c-out.txt -Raw)"; exit 1 }
+          Write-Output ("Built {0:N0} KB" -f ((Get-Item $out).Length / 1KB))
+
+      - name: Test - folders are created in the right place
+        run: |
+          $exe = "$PWD\dist\FolderCreator.exe"
+          $expected = @('Assets','PSD + AI','Ae','Pr','Render','Music','Sfx','VO')
+          function Run-Create([string]$path) {
+            $p = Start-Process $exe -ArgumentList '/create', "`"$path`"" -PassThru
+            if (-not $p.WaitForExit(20000)) { $p.Kill(); Write-Output "::error::/create timed out for $path"; exit 1 }
+          }
+          function Check([string]$dir) {
+            $dir = $dir.TrimEnd('\')
+            $sub = @(Get-ChildItem -LiteralPath $dir -Directory -Recurse | ForEach-Object { $_.FullName.Substring($dir.Length + 1) })
+            Write-Output "Inside ${dir}:"; $sub | ForEach-Object { "   $_" }
+            if ($sub.Count -ne $expected.Count) { Write-Output "::error::Expected $($expected.Count) folders in ${dir}, found $($sub.Count)"; exit 1 }
+            foreach ($e in $expected) { if ($sub -notcontains $e) { Write-Output "::error::Missing '$e' in ${dir}"; exit 1 } }
+          }
+
+          # normal folder, run twice: no duplicates and nothing nested
+          New-Item -ItemType Directory -Force C:\fc-test\plain | Out-Null
+          Run-Create 'C:\fc-test\plain'
+          Run-Create 'C:\fc-test\plain'
+          Check 'C:\fc-test\plain'
+
+          # path ending with a backslash (what Explorer sends for a drive root)
+          New-Item -ItemType Directory -Force C:\fc-test\trail | Out-Null
+          Run-Create 'C:\fc-test\trail\'
+          Check 'C:\fc-test\trail'
+
+          # spaces + Arabic in the path
+          $ar = 'C:\fc-test\' + [string]::new([char[]](0x0645,0x0634,0x0631,0x0648,0x0639)) + ' 2026'
+          New-Item -ItemType Directory -Force $ar | Out-Null
+          Run-Create $ar
+          Check $ar
+
+          # a folder that doesn't exist: nothing must be created
+          Run-Create 'C:\fc-test\does-not-exist'
+          if (Test-Path 'C:\fc-test\does-not-exist') { Write-Output "::error::Created folders in a path that did not exist"; exit 1 }
+          Write-Output "Folder tests passed"
+
+      - name: Test - app starts, registers itself, one copy only
+        run: |
+          $exe = "$PWD\dist\FolderCreator.exe"
+          Remove-Item "$env:APPDATA\FolderCreator" -Recurse -Force -ErrorAction SilentlyContinue
+
+          Start-Process $exe -ArgumentList '/startup'
+          Start-Sleep 4
+          $procs = @(Get-Process FolderCreator -ErrorAction SilentlyContinue)
+          if ($procs.Count -ne 1) { Write-Output "::error::Expected 1 running copy after start, found $($procs.Count)"; exit 1 }
+
+          $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).FolderCreator
+          Write-Output "Startup entry: $run"
+          if ($run -notlike "*FolderCreator.exe*/startup*") { Write-Output "::error::Start-with-Windows entry missing"; exit 1 }
+
+          $bg = 'HKCU:\Software\Classes\Directory\Background\shell\FolderCreator\command'
+          $cmd = (Get-ItemProperty $bg -ErrorAction SilentlyContinue).'(default)'
+          Write-Output "Right-click command: $cmd"
+          if (-not $cmd) { Write-Output "::error::Right-click menu entry missing"; exit 1 }
+          if (-not (Test-Path "$env:APPDATA\FolderCreator\settings.ini")) { Write-Output "::error::settings.ini not written"; exit 1 }
+          Get-Content "$env:APPDATA\FolderCreator\settings.ini"
+
+          # run the exact right-click command Windows would run
+          New-Item -ItemType Directory -Force C:\fc-test\menu | Out-Null
+          $line = $cmd.Replace('%V', 'C:\fc-test\menu')
+          if ($line -notmatch '^"([^"]+)"\s+(.*)$') { Write-Output "::error::Unexpected command format: $line"; exit 1 }
+          $p = Start-Process $Matches[1] -ArgumentList $Matches[2] -PassThru
+          if (-not $p.WaitForExit(20000)) { $p.Kill(); Write-Output "::error::Right-click command timed out"; exit 1 }
+          $n = @(Get-ChildItem C:\fc-test\menu -Directory).Count
+          if ($n -ne 8) { Write-Output "::error::Right-click command made $n folders, expected 8"; exit 1 }
+
+          # opening it again must not start a second copy; it opens Settings instead
+          $p = Start-Process $exe -PassThru
+          $p.WaitForExit(15000) | Out-Null
+          Start-Sleep 3
+          $procs = @(Get-Process FolderCreator -ErrorAction SilentlyContinue)
+          if ($procs.Count -ne 1) { Write-Output "::error::Expected 1 running copy after second launch, found $($procs.Count)"; exit 1 }
+          $title = $procs[0].MainWindowTitle
+          Write-Output "Window open: '$title'"
+          if ($title -ne 'Folder Creator') { Write-Output "::error::Settings window did not open correctly (window title: '$title')"; exit 1 }
+
+          Stop-Process -Name FolderCreator -Force
+          $p = Start-Process $exe -ArgumentList '/uninstall' -PassThru
+          $p.WaitForExit(15000) | Out-Null
+          if ((Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).FolderCreator) { Write-Output "::error::Startup entry not removed"; exit 1 }
+          if (Test-Path 'HKCU:\Software\Classes\Directory\Background\shell\FolderCreator') { Write-Output "::error::Right-click entry not removed"; exit 1 }
+          Write-Output "App tests passed"
+
+      - name: Build installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc "/DAppVersion=$env:APP_VERSION" installer\FolderCreator.iss
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::Inno Setup failed"; exit 1 }
+
+      - name: Test - install and uninstall
+        run: |
+          Get-Process FolderCreator -ErrorAction SilentlyContinue | Stop-Process -Force
+          $p = Start-Process output\FolderCreator_Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LOG=install.log' -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); Write-Output "::error::Installer timed out"; exit 1 }
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 30; Write-Output "::error::Installer exit code $($p.ExitCode)"; exit 1 }
+          $installed = "$env:ProgramFiles\Folder Creator\FolderCreator.exe"
+          if (-not (Test-Path $installed)) { Write-Output "::error::Not installed to Program Files"; exit 1 }
+          Write-Output "Installed: $installed"
+          Start-Sleep 4
+          $running = @(Get-Process FolderCreator -ErrorAction SilentlyContinue).Count
+          Write-Output "Running after install: $running"
+
+          $p = Start-Process "$env:ProgramFiles\Folder Creator\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
+          $p.WaitForExit(60000) | Out-Null
+          for ($i = 0; $i -lt 30 -and (Test-Path $installed); $i++) { Start-Sleep 1 }
+          if (Test-Path $installed) { Write-Output "::error::Uninstall left the app behind"; exit 1 }
+          if (@(Get-Process FolderCreator -ErrorAction SilentlyContinue).Count) { Write-Output "::error::App still running after uninstall"; exit 1 }
+          Write-Output "Install/uninstall test passed"
+
+      - name: Upload build files
         uses: actions/upload-artifact@v4
         with:
           name: FolderCreator_Setup
           path: output/FolderCreator_Setup.exe
 
-      - name: Upload EXE only
-        uses: actions/upload-artifact@v4
-        with:
-          name: FolderCreator_EXE
-          path: dist/FolderCreator.exe
+      - name: Publish download link
+        run: |
+          $tag = "v$env:APP_VERSION"
+          $notes = "Download **FolderCreator_Setup.exe** below, run it, and you're done.`n`nPermanent link to the newest version: https://github.com/${{ github.repository }}/releases/latest/download/FolderCreator_Setup.exe"
+          gh release create $tag output\FolderCreator_Setup.exe --title "Folder Creator $env:APP_VERSION" --notes $notes --latest
