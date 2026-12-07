@@ -184,6 +184,34 @@ jobs:
           & $iscc "/DAppVersion=$env:APP_VERSION" installer\FolderCreator.iss
           if ($LASTEXITCODE -ne 0) { Write-Output "::error::Inno Setup failed"; exit 1 }
 
+      - name: Test - installer removes the old version
+        run: |
+          Get-Process FolderCreator -ErrorAction SilentlyContinue | Stop-Process -Force
+          # fake leftovers of the old Python / AutoHotkey versions
+          $desk = [Environment]::GetFolderPath('Desktop'); $startup = [Environment]::GetFolderPath('Startup')
+          New-Item -ItemType Directory -Force $startup | Out-Null
+          $oldApp = "$env:LOCALAPPDATA\FolderCreator"; $oldBuild = "$desk\FolderCreator"; $oldPF = "${env:ProgramFiles(x86)}\FolderCreator"
+          foreach ($d in $oldApp, "$oldBuild\dist", $oldPF) { New-Item -ItemType Directory -Force $d | Out-Null }
+          'print(1)' | Set-Content "$oldApp\app.py"; '{}' | Set-Content "$oldApp\config.json"; '^+f::' | Set-Content "$oldApp\hotkey.ahk"
+          'print(1)' | Set-Content "$oldBuild\app.py"; Copy-Item "$env:WINDIR\System32\notepad.exe" "$oldBuild\dist\FolderCreator.exe"
+          Copy-Item "$env:WINDIR\System32\notepad.exe" "$oldPF\FolderCreator.exe"
+          '^+n::' | Set-Content "$startup\FolderCreator.ahk"
+          Set-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name FolderCreator -Value "pythonw `"$oldApp\app.py`""
+          $ws = New-Object -ComObject WScript.Shell; $l = $ws.CreateShortcut("$desk\Folder Creator.lnk"); $l.TargetPath = 'pythonw'; $l.Arguments = "`"$oldApp\app.py`""; $l.Save()
+
+          $p = Start-Process output\FolderCreator_Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/LOG=install-old.log' -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); Write-Output "::error::Installer timed out"; exit 1 }
+          Get-Content "$env:TEMP\FolderCreator-cleanup.log" -ErrorAction SilentlyContinue
+          $left = @($oldApp, $oldBuild, $oldPF, "$startup\FolderCreator.ahk", "$desk\Folder Creator.lnk") | Where-Object { Test-Path $_ }
+          foreach ($x in $left) { Write-Output "::error::Old leftover not removed: $x" }
+          Start-Sleep 4
+          $run = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue).FolderCreator
+          Write-Output "Startup entry now: $run"
+          if ($run -like '*pythonw*') { Write-Output "::error::Old startup entry still there"; exit 1 }
+          if (-not (Test-Path "$env:ProgramFiles\Folder Creator\FolderCreator.exe")) { Write-Output "::error::New version not installed"; exit 1 }
+          if ($left.Count) { exit 1 }
+          Write-Output "Old version fully removed, new version installed"
+
       - name: Test - install and uninstall
         run: |
           Get-Process FolderCreator -ErrorAction SilentlyContinue | Stop-Process -Force

@@ -30,6 +30,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\dist\FolderCreator.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "cleanup-old.ps1"; Flags: dontcopy
 
 [Icons]
 Name: "{autoprograms}\Folder Creator"; Filename: "{app}\FolderCreator.exe"
@@ -45,12 +46,17 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/f /im FolderCreator.exe"; Flags: r
 Filename: "{app}\FolderCreator.exe"; Parameters: "/uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "CleanRegistry"
 
 [Code]
-// Close a running copy before installing an update over it.
+// Before installing: close a running copy, then remove every trace of the
+// OLD Folder Creator (Python / AutoHotkey versions and their files).
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/f /im FolderCreator.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  ExtractTemporaryFile('cleanup-old.ps1');
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+       '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\cleanup-old.ps1') + '" -Silent',
+       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);
   Result := '';
 end;
